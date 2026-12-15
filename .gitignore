@@ -1,0 +1,6 @@
+node_modules/
+.evidence/
+build/
+raw_data/
+.venv/
+.DS_Store
