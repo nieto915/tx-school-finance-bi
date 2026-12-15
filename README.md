@@ -1,67 +1,59 @@
-# Evidence Project
+# Hello Framework
 
-This is an Evidence Studio project — interactive data reports written in Markdown with embedded Markdoc components, backed by SQL.
+This is an [Observable Framework](https://observablehq.com/framework/) app. To install the required dependencies, run:
 
-The latest version of Evidence has some key changes you may not be aware of (recent AI models aren't trained on the new syntax) — read these carefully:
-1. The docs are now hosted at https://docs.evidence.studio
-2. You run the [Evidence CLI](https://docs.evidence.studio/cli) to start the dev server, validate syntax, retrieve docs etc. Run `evidence help` to see all commands.
-3. The syntax has changed:
-  a. Components are markdoc style {% table data="demo.daily_orders" /%}
-  b. SQL now runs ClickHouse SQL, unless you are using a direct connector, in which case it runs native SQL for your warehouse
-4. Sample data is available, run `evidence tables` to see it.
-
-## Install Evidence CLI
-### MacOS / Linux
-```shell
-curl -fsSL https://evidence.studio/install.sh | sh
 ```
-### Windows
-```powershell
-irm https://evidence.studio/install.ps1 | iex
+npm install
 ```
 
-## Using the CLI
+Then, to start the local preview server, run:
 
-- `evidence help` — discover all available commands
-- `evidence login` — authenticate (the user may need to run this themselves, as it requires a browser verification code step)
-- `evidence dev` — start the local dev server to view report pages; show the user the URL, or — better — open it in their browser
-- `evidence validate` — check Markdown and component syntax
-
-## Example: Sample Data
-
-````markdown
-# Orders by Month
-
-{% dropdown data="demo.daily_orders" id="category" value_column="category" /%}
-
-{% table
-  data="demo.daily_orders"
-  filters=["category"]
-/%}
-````
-
-## Example: Inline Data
-
-````markdown
-
-```sql item_sales
-select 223 as sales, 'Widgets' as product
-union all
-select 498 as sales, 'Gizmos' as product
-union all
-select 354 as sales, 'Thingys' as product
+```
+npm run dev
 ```
 
-# Product Sales
+Then visit <http://localhost:3000> to preview your app.
 
-{% bar_chart
-  data="item_sales"
-  x="product"
-  y="sum(sales)"
-  order="sum(sales) desc"
-/%}
+For more, see <https://observablehq.com/framework/getting-started>.
 
-````
+## Project structure
 
-## Credentials
-Credentials for direct connectors live in connection.yaml in the project root. If connection.yaml is not specified the Evidence Warehouse will be used.
+A typical Framework project looks like this:
+
+```ini
+.
+├─ src
+│  ├─ components
+│  │  └─ timeline.js           # an importable module
+│  ├─ data
+│  │  ├─ launches.csv.js       # a data loader
+│  │  └─ events.json           # a static data file
+│  ├─ example-dashboard.md     # a page
+│  ├─ example-report.md        # another page
+│  └─ index.md                 # the home page
+├─ .gitignore
+├─ observablehq.config.js      # the app config file
+├─ package.json
+└─ README.md
+```
+
+**`src`** - This is the “source root” — where your source files live. Pages go here. Each page is a Markdown file. Observable Framework uses [file-based routing](https://observablehq.com/framework/project-structure#routing), which means that the name of the file controls where the page is served. You can create as many pages as you like. Use folders to organize your pages.
+
+**`src/index.md`** - This is the home page for your app. You can have as many additional pages as you’d like, but you should always have a home page, too.
+
+**`src/data`** - You can put [data loaders](https://observablehq.com/framework/data-loaders) or static data files anywhere in your source root, but we recommend putting them here.
+
+**`src/components`** - You can put shared [JavaScript modules](https://observablehq.com/framework/imports) anywhere in your source root, but we recommend putting them here. This helps you pull code out of Markdown files and into JavaScript modules, making it easier to reuse code across pages, write tests and run linters, and even share code with vanilla web applications.
+
+**`observablehq.config.js`** - This is the [app configuration](https://observablehq.com/framework/config) file, such as the pages and sections in the sidebar navigation, and the app’s title.
+
+## Command reference
+
+| Command           | Description                                              |
+| ----------------- | -------------------------------------------------------- |
+| `npm install`            | Install or reinstall dependencies                        |
+| `npm run dev`        | Start local preview server                               |
+| `npm run build`      | Build your static site, generating `./dist`              |
+| `npm run deploy`     | Deploy your app to Observable                            |
+| `npm run clean`      | Clear the local data loader cache                        |
+| `npm run observable` | Run commands like `observable help`                      |

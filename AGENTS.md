@@ -1,1 +1,0 @@
-/Users/nieto/Library/Caches/degit/github/evidence-dev/template/extract-91FuAY/README.md
