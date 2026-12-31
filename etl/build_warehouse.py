@@ -2,13 +2,14 @@ import pathlib
 import re
 import pandas as pd
 
-# 1. Resolve project paths dynamically so the script works from any working directory
+#  Resolve project paths dynamically so the script works from any working directory
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RAW_PEIMS = ROOT / "raw_data" / "peims"
+RAW_TAPR = ROOT / "raw_data" / "tapr"
 DATA_MART = ROOT / "data_mart"
 DATA_MART.mkdir(exist_ok=True)  # Create data_mart/ if it doesn't exist yet
 
-# 2. Explicit 12-CDN allowlist: {6-digit CDN: (Display Name, Is_Charter)}
+#   Explicit 12-CDN allowlist: {6-digit CDN: (Display Name, Is_Charter)}
 #    We filter by CDN instead of REGION == '19' because IDEA (108807) is HQ'd in Region 1.
 TARGET_CDNS = {
     "071901": ("Clint ISD", False),
@@ -24,6 +25,36 @@ TARGET_CDNS = {
     "071801": ("Burnham Wood Charter", True),
     "071804": ("El Paso Academy", True),
 }
+
+# Explicit El Paso campus allowlist for multi-region charters (IDEA & Harmony West TX).
+# All other 10 CDNs include every campus under their 6-digit CDN.
+EL_PASO_CAMPUS_ALLOWLIST = {
+    "108807": 
+                {
+                    "108807040", "108807084", "108807085", "108807140",
+                    "108807184", "108807185", "108807201", "108807301",
+                }
+    ,
+    "071806": 
+                {
+                    "071806001", "071806002", "071806006", "071806007",
+                }
+    ,
+    }
+
+def _clean_campus_id(series: pd.Series) -> pd.Series:
+    """Strip legacy TEA apostrophes (') and pad campus IDs to 9 digits."""
+    return series.str.lstrip("'").str.strip().str.zfill(9)
+
+
+def _is_el_paso_campus(df: pd.DataFrame) -> pd.Series:
+    """Keep all campuses for local CDNs; apply explicit allowlist for IDEA & Harmony."""
+    multi_region = df["cdn"].isin(EL_PASO_CAMPUS_ALLOWLIST)
+    in_allowlist = df.apply(
+        lambda r: r["campus_id"] in EL_PASO_CAMPUS_ALLOWLIST.get(r["cdn"], set()),
+        axis=1,
+    )
+    return (~multi_region) | in_allowlist
 
 def extract_year(filename: str) -> int:
     """Parse 2-digit ('24') or 4-digit ('2024') year from TEA filenames -> 2024."""
@@ -128,17 +159,103 @@ def load_peims() -> pd.DataFrame:
 
     return out.sort_values(["school_year", "cdn"]).reset_index(drop=True)
 
+def load_tapr() -> pd.DataFrame:
+    campus_frames = []
+
+    # --- A. Legacy TAPR (2021-2023): short TEA codes + enrollment-weighted STAAR % ---
+    legacy_years = {2021: "2020-21", 2022: "2021-22", 2023: "2022-23"}
+    for yr, sy in legacy_years.items():
+        yy = str(yr)[-2:]
+        meets_col = f"CD000A0012{yy}R"
+
+        stud = pd.read_csv(RAW_TAPR / f"CSTUD{sy}.csv", dtype=str, usecols=["CAMPUS", "CPETALLC", "CPETECOC", "CPETSPEC"])
+        staar = pd.read_csv(RAW_TAPR / f"CSTAAR_ALL{sy}.csv", dtype=str, usecols=["CAMPUS", meets_col])
+
+        stud["campus_id"] = _clean_campus_id(stud["CAMPUS"])
+        staar["campus_id"] = _clean_campus_id(staar["CAMPUS"])
+        stud["cdn"] = stud["campus_id"].str.slice(0, 6)
+
+        # Filter to our 12 target CDNs early before merging STAAR
+        stud = stud.loc[stud["cdn"].isin(TARGET_CDNS)].copy()
+        df = stud.merge(staar[["campus_id", meets_col]], on="campus_id", how="left")
+
+        df["school_year"] = yr
+        df["enrollment"] = pd.to_numeric(df["CPETALLC"], errors="coerce").fillna(0.0)
+        df["econ_disadv_count"] = pd.to_numeric(df["CPETECOC"], errors="coerce").fillna(0.0)
+        df["sped_count"] = pd.to_numeric(df["CPETSPEC"], errors="coerce").fillna(0.0)
+        df["staar_meets_pct_campus"] = pd.to_numeric(df[meets_col], errors="coerce")
+
+        # Legacy CSTAAR_ALL only gives % (no raw test denominator), so weight by campus enrollment
+        df["staar_tests"] = df["enrollment"].where(df["staar_meets_pct_campus"].notna(), 0.0)
+        df["staar_meets_num"] = (df["staar_meets_pct_campus"] / 100.0) * df["staar_tests"]
+        campus_frames.append(df[["cdn", "campus_id", "school_year", "enrollment", "econ_disadv_count", "sped_count", "staar_tests", "staar_meets_num"]])
+
+    # --- B. Modern TAPR (2024-2026): human-readable headers + exact test counts ---
+    for yr in [2024, 2025, 2026]:
+        sy = f"{yr - 1}-{str(yr)[-2:]}"
+        c_col = "Campus #" if yr == 2026 else "9 Digit Campus Number"
+        e_all = f"Campus {yr} Student Enrollment: All Students Count"
+        eco_label = "Econ Disadv" if yr == 2024 else "Economically Disadvantaged"
+        e_eco = f"Campus {yr} Student Enrollment: {eco_label} Count"
+        e_spd = f"Campus {yr} Student Enrollment: Special Ed Count"
+        t_col = f"STAAR Performance, All Subjects, SY {sy}, All Students, # of Tests"
+        m_col = f"STAAR Performance, All Subjects, SY {sy}, All Students, # At Meets GL Standard or Above"
+
+        stud = pd.read_csv(RAW_TAPR / f"{yr} Campus Student Information.csv", dtype=str, usecols=[c_col, e_all, e_eco, e_spd])
+        staar = pd.read_csv(RAW_TAPR / f"{yr} Campus STAAR All Grades.csv", dtype=str, usecols=[c_col, t_col, m_col])
+
+        stud["campus_id"] = _clean_campus_id(stud[c_col])
+        staar["campus_id"] = _clean_campus_id(staar[c_col])
+        stud["cdn"] = stud["campus_id"].str.slice(0, 6)
+
+        stud = stud.loc[stud["cdn"].isin(TARGET_CDNS)].copy()
+        df = stud.merge(staar[["campus_id", t_col, m_col]], on="campus_id", how="left")
+
+        df["school_year"] = yr
+        df["enrollment"] = pd.to_numeric(df[e_all], errors="coerce").fillna(0.0)
+        df["econ_disadv_count"] = pd.to_numeric(df[e_eco], errors="coerce").fillna(0.0)
+        df["sped_count"] = pd.to_numeric(df[e_spd], errors="coerce").fillna(0.0)
+        df["staar_tests"] = pd.to_numeric(df[t_col], errors="coerce").fillna(0.0)
+        df["staar_meets_num"] = pd.to_numeric(df[m_col], errors="coerce").fillna(0.0)
+        campus_frames.append(df[["cdn", "campus_id", "school_year", "enrollment", "econ_disadv_count", "sped_count", "staar_tests", "staar_meets_num"]])
+
+    campuses = pd.concat(campus_frames, ignore_index=True)
+
+    # 1. Statewide enrollment per (cdn, school_year) -> denominator for PEIMS $/pupil
+    statewide = (
+        campuses.groupby(["cdn", "school_year"], as_index=False)["enrollment"]
+        .sum()
+        .rename(columns={"enrollment": "statewide_enrollment"})
+    )
+
+    # 2. El Paso-only footprint -> demographics & STAAR rates without Lubbock/Odessa/RGV mixing in
+    ep_campuses = campuses.loc[_is_el_paso_campus(campuses)]
+    ep = (
+        ep_campuses.groupby(["cdn", "school_year"], as_index=False)[
+            ["enrollment", "econ_disadv_count", "sped_count", "staar_tests", "staar_meets_num"]
+        ]
+        .sum()
+        .rename(columns={"enrollment": "ep_enrollment"})
+    )
+
+    out = statewide.merge(ep, on=["cdn", "school_year"], how="left")
+    out["econ_disadv_pct"] = out["econ_disadv_count"] / out["ep_enrollment"]
+    out["sped_pct"] = out["sped_count"] / out["ep_enrollment"]
+    out["staar_meets_pct"] = out["staar_meets_num"] / out["staar_tests"]
+    return out.sort_values(["school_year", "cdn"]).reset_index(drop=True)
+
+
 if __name__ == "__main__":
     peims = load_peims()
-    out_path = DATA_MART / "peims_district_year.parquet"
-    peims.to_parquet(out_path, index=False)
+    peims.to_parquet(DATA_MART / "peims_district_year.parquet", index=False)
 
-    print(f"Saved {len(peims)} rows -> {out_path}\n")
-    preview = peims[peims["school_year"] == 2024][
-        ["cdn", "district_name", "total_operating_spend", "instruction_share", "overhead_share"]
+    tapr = load_tapr()
+    tapr.to_parquet(DATA_MART / "tapr_district_year.parquet", index=False)
+
+    print(f"PEIMS: {len(peims)} rows | TAPR: {len(tapr)} rows\n")
+    preview = tapr[tapr["school_year"] == 2024][
+        ["cdn", "statewide_enrollment", "ep_enrollment", "econ_disadv_pct", "sped_pct", "staar_meets_pct"]
     ].copy()
-    preview["total_operating_spend"] = preview["total_operating_spend"].map(lambda x: f"${x:,.0f}")
-    preview["instruction_share"] = preview["instruction_share"].map(lambda x: f"{x:.1%}")
-    preview["overhead_share"] = preview["overhead_share"].map(lambda x: f"{x:.1%}")
+    for col in ["econ_disadv_pct", "sped_pct", "staar_meets_pct"]:
+        preview[col] = preview[col].map(lambda x: f"{x:.1%}")
     print(preview.to_string(index=False))
- 
