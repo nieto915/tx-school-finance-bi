@@ -1,8 +1,21 @@
-node_modules/
-.evidence/
-build/
-raw_data/
+# Python & local notebooks
 .venv/
+__pycache__/
+scratch/
+scrap_code.ipynb
+full-output*
+
+# Raw & generated data (reproducible via etl/)
+raw_data/
+data_mart/
+*.parquet
+*.duckdb
+
+# Observable Framework build/cache
+node_modules/
+.observablehq/
+dist/
+
+# OS & editor noise
 .DS_Store
 .vscode/
-handoff.md
