@@ -6,6 +6,7 @@ import pandas as pd
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RAW_PEIMS = ROOT / "raw_data" / "peims"
 RAW_TAPR = ROOT / "raw_data" / "tapr"
+RAW_DISC = ROOT / "raw_data" / "discipline"
 DATA_MART = ROOT / "data_mart"
 DATA_MART.mkdir(exist_ok=True)  # Create data_mart/ if it doesn't exist yet
 
@@ -244,6 +245,85 @@ def load_tapr() -> pd.DataFrame:
     out["staar_meets_pct"] = out["staar_meets_num"] / out["staar_tests"]
     return out.sort_values(["school_year", "cdn"]).reset_index(drop=True)
 
+def load_discipline() -> pd.DataFrame:
+    frames = []
+
+    # Map (SECTION, HEADING NAME, INDICATOR) -> clean output column name
+    metric_map = {
+        ("A-CAMPUS CUMULATIVE YEAR END ENROLLMENT", "CUMULATIVE YEAR END ENROLLMENT", "STUDENT COUNTS"): "cum_enrollment",
+        ("A-CAMPUS CUMULATIVE YEAR END ENROLLMENT", "SPECIAL ED.", "STUDENT COUNTS"): "cum_sped_enrollment",
+        ("B-DISCIPLINE DATA", "ALL DISCIPLINE", "STUDENT COUNTS"): "all_disc_students",
+        ("B-DISCIPLINE DATA", "ALL DISCIPLINE", "ACTION COUNTS"): "all_disc_actions",
+        ("B-DISCIPLINE DATA", "IN SCHOOL SUSPENSIONS", "STUDENT COUNTS"): "iss_students",
+        ("B-DISCIPLINE DATA", "IN SCHOOL SUSPENSIONS", "ACTION COUNTS"): "iss_actions",
+        ("B-DISCIPLINE DATA", "OUT OF SCHOOL SUSPENSIONS", "STUDENT COUNTS"): "oss_students",
+        ("B-DISCIPLINE DATA", "OUT OF SCHOOL SUSPENSIONS", "ACTION COUNTS"): "oss_actions",
+        ("B-DISCIPLINE DATA", "DAEP PLACEMENTS", "STUDENT COUNTS"): "daep_students",
+        ("B-DISCIPLINE DATA", "DAEP PLACEMENTS", "ACTION COUNTS"): "daep_actions",
+        ("C-IN SCHOOL SUSPENSIONS", "SPECIAL ED.", "STUDENT COUNTS"): "sped_iss_students",
+        ("D-OUT OF SCHOOL SUSPENSIONS", "SPECIAL ED.", "STUDENT COUNTS"): "sped_oss_students",
+        ("E-DAEP PLACEMENTS", "SPECIAL ED.", "STUDENT COUNTS"): "sped_daep_students",
+    }
+
+    use_cols = ["CAMPUS", "SECTION", "HEADING NAME", "INDICATOR", "VALUE"]
+
+    for path in sorted(RAW_DISC.glob("CAMPUS_summary_*.csv")):
+        yr = extract_year(path.name)
+        df = pd.read_csv(path, skiprows=6, encoding="latin-1", dtype=str, usecols=use_cols)
+
+        df["campus_id"] = _clean_campus_id(df["CAMPUS"])
+        df["cdn"] = df["campus_id"].str.slice(0, 6)
+
+        # Keep only our 12 target CDNs and El Paso campuses (via allowlist)
+        df = df.loc[df["cdn"].isin(TARGET_CDNS)].copy()
+        df = df.loc[_is_el_paso_campus(df)].copy()
+
+        # Strip whitespace so subtle spacing differences in TEA labels don't break matches
+        sec = df["SECTION"].str.strip()
+        hdg = df["HEADING NAME"].str.strip()
+        ind = df["INDICATOR"].str.strip()
+
+        df["metric"] = [metric_map.get(k) for k in zip(sec, hdg, ind)]
+        df = df.loc[df["metric"].notna()].copy()
+
+        # Coerce FERPA-masked strings ('<10') and negative sentinel codes (-999) to NaN -> 0
+        val = pd.to_numeric(df["VALUE"].str.strip(), errors="coerce")
+        df["num_val"] = val.where(val >= 0).fillna(0.0)
+        df["is_masked"] = val.isna() | (val < 0)
+        df["school_year"] = yr
+
+        frames.append(df[["cdn", "school_year", "metric", "num_val", "is_masked"]])
+
+    long_df = pd.concat(frames, ignore_index=True)
+
+    # Pivot summed campus counts into one row per (cdn, school_year)
+    wide = (
+        long_df.pivot_table(
+            index=["cdn", "school_year"],
+            columns="metric",
+            values="num_val",
+            aggfunc="sum",
+            fill_value=0.0,
+        )
+        .reset_index()
+    )
+    wide.columns.name = None
+
+    # Track how many campus-metric cells were FERPA-masked ('<10') per district-year
+    masked_counts = (
+        long_df.groupby(["cdn", "school_year"], as_index=False)["is_masked"]
+        .sum()
+        .rename(columns={"is_masked": "disc_masked_cells"})
+    )
+    wide = wide.merge(masked_counts, on=["cdn", "school_year"], how="left")
+
+    # Compute student-level exclusionary discipline rates (unique students / cumulative enrollment)
+    wide["all_disc_rate"] = wide["all_disc_students"] / wide["cum_enrollment"]
+    wide["iss_rate"] = wide["iss_students"] / wide["cum_enrollment"]
+    wide["oss_rate"] = wide["oss_students"] / wide["cum_enrollment"]
+    wide["daep_rate"] = wide["daep_students"] / wide["cum_enrollment"]
+
+    return wide.sort_values(["school_year", "cdn"]).reset_index(drop=True)
 
 if __name__ == "__main__":
     peims = load_peims()
@@ -252,10 +332,13 @@ if __name__ == "__main__":
     tapr = load_tapr()
     tapr.to_parquet(DATA_MART / "tapr_district_year.parquet", index=False)
 
-    print(f"PEIMS: {len(peims)} rows | TAPR: {len(tapr)} rows\n")
-    preview = tapr[tapr["school_year"] == 2024][
-        ["cdn", "statewide_enrollment", "ep_enrollment", "econ_disadv_pct", "sped_pct", "staar_meets_pct"]
+    disc = load_discipline()
+    disc.to_parquet(DATA_MART / "discipline_district_year.parquet", index=False)
+
+    print(f"PEIMS: {len(peims)} rows | TAPR: {len(tapr)} rows | Discipline: {len(disc)} rows\n")
+    preview = disc[disc["school_year"] == 2024][
+        ["cdn", "cum_enrollment", "iss_rate", "oss_rate", "daep_rate", "all_disc_rate", "disc_masked_cells"]
     ].copy()
-    for col in ["econ_disadv_pct", "sped_pct", "staar_meets_pct"]:
+    for col in ["iss_rate", "oss_rate", "daep_rate", "all_disc_rate"]:
         preview[col] = preview[col].map(lambda x: f"{x:.1%}")
     print(preview.to_string(index=False))
